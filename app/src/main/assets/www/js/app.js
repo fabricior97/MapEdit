@@ -927,6 +927,65 @@
     fr.readAsText(f);
   });
 
+  /* ---- imagem de fundo: preenche uma area (em tiles) com uma imagem, no lugar da cor lisa ---- */
+  var bgi = { img: null, name: '' };
+  function hexRgb(h) { var m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(h || ''); return m ? [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)] : [59, 143, 44]; }
+  function bgNum(id, d) { var v = parseInt($(id).value, 10); return isNaN(v) ? d : v; }
+  function updBg() {
+    if (!$('bgRes')) return;
+    $('bgRes').textContent = bgi.img ? 'Imagem: ' + bgi.name + ' (' + bgi.img.width + ' x ' + bgi.img.height + ' px).' : 'Nenhuma imagem escolhida.';
+  }
+  function modalFundo() {
+    if (!M) { toast('Crie ou abra um mapa primeiro.'); return; }
+    showModal('Imagem de fundo',
+      '<div class="hint">Escolha uma imagem e a área do mapa (em tiles) que ela vai cobrir. Depois pode escolher outra imagem para outra área. Dá para desfazer.</div>' +
+      '<button class="btn" id="bgOpen" style="width:100%">Escolher imagem (PNG/JPG)</button><div class="hint" id="bgRes"></div>' +
+      '<div class="grid2"><div><span class="lbl">Começa no tile X</span><input type="number" id="bgX" value="0" min="0"></div><div><span class="lbl">Começa no tile Y</span><input type="number" id="bgY" value="0" min="0"></div></div>' +
+      '<div class="grid2"><div><span class="lbl">Largura (tiles)</span><input type="number" id="bgW" value="' + M.mw + '" min="1"></div><div><span class="lbl">Altura (tiles)</span><input type="number" id="bgH" value="' + M.mh + '" min="1"></div></div>' +
+      '<button class="btn" id="bgAll" style="width:100%;margin-top:4px">Área = mapa inteiro</button>' +
+      '<span class="lbl">Como a imagem preenche a área</span><select id="bgMode"><option value="tile">Repetir (tamanho original, em mosaico)</option><option value="stretch">Esticar para caber</option><option value="cover">Cobrir (mantém proporção, corta o excesso)</option></select>' +
+      '<div class="chk"><input type="checkbox" id="bgOnly"><span>Só onde ainda está a cor de fundo (não cobre o que eu já desenhei)</span></div>',
+      [{ t: 'Cancelar' }, { t: 'Aplicar', cls: 'ok', fn: applyBg }]);
+    $('bgOpen').onclick = function () { $('fBg').click(); };
+    $('bgAll').onclick = function () { $('bgX').value = 0; $('bgY').value = 0; $('bgW').value = M.mw; $('bgH').value = M.mh; };
+    updBg();
+  }
+  function applyBg() {
+    var im = bgi.img; if (!im) { toast('Escolha a imagem primeiro.'); return false; }
+    var T = M.T, x = bgNum('bgX', 0), y = bgNum('bgY', 0), w = bgNum('bgW', M.mw), h = bgNum('bgH', M.mh);
+    x = Math.max(0, x); y = Math.max(0, y); w = Math.min(w, M.mw - x); h = Math.min(h, M.mh - y);
+    if (w < 1 || h < 1) { toast('Área fora do mapa.'); return false; }
+    var px = x * T, py = y * T, pw = w * T, ph = h * T, mode = $('bgMode').value, only = $('bgOnly').checked;
+    var tmp = mkCanvas(pw, ph), tg = tmp.getContext('2d'), rgb = hexRgb(M.bg);
+    tg.imageSmoothingEnabled = false;
+    if (mode === 'tile') { tg.fillStyle = tg.createPattern(im, 'repeat'); tg.fillRect(0, 0, pw, ph); }
+    else if (mode === 'stretch') tg.drawImage(im, 0, 0, pw, ph);
+    else { var k = Math.max(pw / im.width, ph / im.height), dw = im.width * k, dh = im.height * k; tg.drawImage(im, (pw - dw) / 2, (ph - dh) / 2, dw, dh); }
+    var cur = M.g.getImageData(px, py, pw, ph), oldI = M.g.getImageData(px, py, pw, ph);
+    var base = mkCanvas(pw, ph), bg2 = base.getContext('2d'); bg2.fillStyle = M.bg; bg2.fillRect(0, 0, pw, ph); bg2.drawImage(tmp, 0, 0);
+    var nd = bg2.getImageData(0, 0, pw, ph), d = cur.data, n = nd.data, i;
+    if (only) {
+      for (i = 0; i < d.length; i += 4) if (d[i] === rgb[0] && d[i + 1] === rgb[1] && d[i + 2] === rgb[2] && d[i + 3] === 255) { d[i] = n[i]; d[i + 1] = n[i + 1]; d[i + 2] = n[i + 2]; d[i + 3] = n[i + 3]; }
+    } else cur = nd;
+    var newI = cur;
+    applyRegion(newI, px, py);
+    pushH({ undo: function () { applyRegion(oldI, px, py); }, redo: function () { applyRegion(newI, px, py); } });
+    redraw(); toast('Fundo aplicado em ' + w + ' x ' + h + ' tiles.', 2500);
+    return true;
+  }
+  $('fBg').addEventListener('change', function (e) {
+    var f = e.target.files && e.target.files[0]; e.target.value = ''; if (!f) return;
+    var fr = new FileReader();
+    fr.onload = function () {
+      var im = new Image();
+      im.onload = function () { bgi.img = im; bgi.name = f.name; updBg(); };
+      im.onerror = function () { toast('Não consegui ler essa imagem.'); };
+      im.src = fr.result;
+    };
+    fr.onerror = function () { toast('Erro ao ler o arquivo.'); };
+    fr.readAsDataURL(f);
+  });
+
   /* ---- zonas de mato ---- */
   function zoneModal(id) {
     var z = id ? clone(M.zones.filter(function (q) { return q.id === id; })[0]) : null;
@@ -1192,6 +1251,7 @@
     else if (a === 'exportar') { if (M) exportGame(); else toast('Crie um mapa primeiro.'); }
     else if (a === 'pngmapa') modalPngMapa();
     else if (a === 'juntar') modalJuntar();
+    else if (a === 'fundo') modalFundo();
     else if (a === 'png') openCrop();
     else if (a === 'tamanho') { if (M) modalTamanho(); else toast('Crie um mapa primeiro.'); }
     else if (a === 'undo') undo();
