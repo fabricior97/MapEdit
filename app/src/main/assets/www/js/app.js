@@ -843,6 +843,90 @@
     fr.readAsDataURL(f);
   });
 
+  /* ---- juntar mapas: cola outro projeto ao lado do atual (cidade + rota + outra cidade) ---- */
+  var jn = { o: null };
+  function readProjectObj(o, cb) {
+    if (!o || o.format !== 'valkmap' || !o.art) { toast('Arquivo de projeto inválido.'); return; }
+    var im = new Image();
+    im.onload = function () {
+      var T = o.tileSize || 16, mw = o.width, mh = o.height;
+      if (!(mw >= 1 && mh >= 1) || im.width !== mw * T || im.height !== mh * T) { toast('A imagem do projeto não bate com o tamanho do mapa.'); return; }
+      var art = mkCanvas(im.width, im.height); art.getContext('2d').drawImage(im, 0, 0);
+      cb({ name: o.name || 'mapa', mw: mw, mh: mh, T: T, bg: o.bg || '#3b8f2c', art: art, blk: fromRows(o.block, mw, mh), gr: fromRows(o.grass, mw, mh), wt: fromRows(o.water, mw, mh), zones: o.zones || [], warps: o.warps || [], spawn: o.spawn || null });
+    };
+    im.onerror = function () { toast('Não consegui ler a imagem do projeto.'); };
+    im.src = o.art;
+  }
+  function jnCalc() {
+    var o = jn.o; if (!o || !M || !$('jnSide')) return null;
+    var side = $('jnSide').value, off = parseInt($('jnOff').value, 10) || 0, ox, oy;
+    if (side === 'right') { ox = M.mw; oy = off; }
+    else if (side === 'left') { ox = -o.mw; oy = off; }
+    else if (side === 'down') { ox = off; oy = M.mh; }
+    else { ox = off; oy = -o.mh; }
+    var minX = Math.min(0, ox), minY = Math.min(0, oy);
+    return { cx: -minX, cy: -minY, px: ox - minX, py: oy - minY, nw: Math.max(M.mw, ox + o.mw) - minX, nh: Math.max(M.mh, oy + o.mh) - minY };
+  }
+  function updJn() {
+    if (!$('jnRes')) return;
+    var r = jnCalc(), o = jn.o;
+    $('jnRes').textContent = !o ? 'Escolha o projeto do outro mapa.' : r ? 'Resultado: mapa único de ' + r.nw + ' x ' + r.nh + ' tiles (' + r.nw * M.T + ' x ' + r.nh * M.T + ' px).' : '';
+  }
+  function modalJuntar() {
+    if (!M) { toast('Crie ou abra um mapa primeiro.'); return; }
+    showModal('Juntar mapa',
+      '<div class="hint">Ex.: com a Cidade A aberta, junte a Rota 1 ao lado direito; depois junte a Cidade B. No fim, tudo vira UM mapa só, sem tela de carregamento no meio.</div>' +
+      '<button class="btn" id="jnOpen" style="width:100%">Escolher projeto (.valkmap.json) para juntar</button><div class="hint" id="jnInfo">' + (jn.o ? esc(jn.o.name) + ': ' + jn.o.mw + ' x ' + jn.o.mh + ' tiles (tile ' + jn.o.T + ' px)' : 'Nenhum projeto escolhido.') + '</div>' +
+      '<span class="lbl">Colar o outro mapa</span><select id="jnSide"><option value="right">Ao lado direito (leste)</option><option value="left">Ao lado esquerdo (oeste)</option><option value="down">Embaixo (sul)</option><option value="up">Em cima (norte)</option></select>' +
+      '<span class="lbl">Deslocamento em tiles para alinhar os caminhos (pode ser negativo)</span><input type="number" id="jnOff" value="0">' +
+      '<div class="chk"><input type="checkbox" id="jnRm" checked><span>Apagar as entradas que ligavam um mapa ao outro</span></div>' +
+      '<div class="hint" id="jnRes"></div><div class="hint">Os dois mapas precisam ter o mesmo tamanho de tile. As zonas de mato do outro mapa são copiadas junto. Dá para desfazer.</div>',
+      [{ t: 'Cancelar' }, { t: 'Juntar', cls: 'ok', fn: applyJoin }]);
+    $('jnOpen').onclick = function () { $('fJoin').click(); };
+    $('jnSide').onchange = updJn; $('jnOff').oninput = updJn; updJn();
+  }
+  function applyJoin() {
+    var o = jn.o, r = jnCalc(); if (!o || !r) { toast('Escolha o projeto do outro mapa.'); return false; }
+    if (o.T !== M.T) { toast('Tile diferente: o atual tem ' + M.T + ' px e o outro ' + o.T + ' px. Use o mesmo tile.', 4000); return false; }
+    var T = M.T; if (!gridOk(r.nw, r.nh, T)) return false;
+    var zs = clone(M.zones), nid = 0, map = { 0: 0 };
+    zs.forEach(function (z) { nid = Math.max(nid, z.id); });
+    for (var zi = 0; zi < o.zones.length; zi++) {
+      nid++; if (nid > 35) { toast('Passou de 35 zonas de mato no total.', 3500); return false; }
+      var z = o.zones[zi]; map[z.id] = nid; zs.push({ id: nid, name: z.name, color: z.color, encounters: clone(z.encounters || []) });
+    }
+    var art = mkCanvas(r.nw * T, r.nh * T), g = art.getContext('2d');
+    g.fillStyle = M.bg; g.fillRect(0, 0, art.width, art.height);
+    g.drawImage(M.art, r.cx * T, r.cy * T); g.drawImage(o.art, r.px * T, r.py * T);
+    var blk = new Uint8Array(r.nw * r.nh), gr = new Uint8Array(r.nw * r.nh), wt = new Uint8Array(r.nw * r.nh), x, y;
+    for (y = 0; y < M.mh; y++) for (x = 0; x < M.mw; x++) { var a = (y + r.cy) * r.nw + x + r.cx, b = y * M.mw + x; blk[a] = M.blk[b]; gr[a] = M.gr[b]; wt[a] = M.wt[b]; }
+    for (y = 0; y < o.mh; y++) for (x = 0; x < o.mw; x++) {
+      var a2 = (y + r.py) * r.nw + x + r.px, b2 = y * o.mw + x;
+      if (o.blk[b2]) blk[a2] = 1; if (o.wt[b2]) wt[a2] = 1; if (o.gr[b2]) gr[a2] = map[o.gr[b2]] || 0;
+    }
+    var rm = $('jnRm').checked, nOther = slug(o.name), nCur = slug(M.name), seen = {}, warps = [];
+    function addW(w, dx, dy) { var k = (w.x + dx) + ',' + (w.y + dy); if (seen[k]) return; seen[k] = 1; warps.push({ x: w.x + dx, y: w.y + dy, to: w.to, tx: w.tx, ty: w.ty, dir: w.dir }); }
+    M.warps.forEach(function (w) { if (!(rm && w.to === nOther)) addW(w, r.cx, r.cy); });
+    o.warps.forEach(function (w) { if (!(rm && w.to === nCur)) addW(w, r.px, r.py); });
+    var sp = M.spawn ? { x: M.spawn.x + r.cx, y: M.spawn.y + r.cy } : (o.spawn ? { x: o.spawn.x + r.px, y: o.spawn.y + r.py } : null);
+    commitGrid({ mw: r.nw, mh: r.nh, art: art, blk: blk, gr: gr, wt: wt, warps: warps, spawn: sp }, 'Mapas juntados: ' + r.nw + ' x ' + r.nh + ' tiles.');
+    M.zones = zs; renderSide(); scheduleSave();
+    return true;
+  }
+  $('fJoin').addEventListener('change', function (e) {
+    var f = e.target.files && e.target.files[0]; e.target.value = ''; if (!f) return;
+    var fr = new FileReader();
+    fr.onload = function () {
+      var o; try { o = JSON.parse(fr.result); } catch (_) { toast('Esse arquivo não é um projeto válido.'); return; }
+      readProjectObj(o, function (p) {
+        jn.o = p;
+        if ($('jnInfo')) $('jnInfo').textContent = p.name + ': ' + p.mw + ' x ' + p.mh + ' tiles (tile ' + p.T + ' px)' + (p.T !== M.T ? ' - TILE DIFERENTE do mapa atual!' : '');
+        updJn();
+      });
+    };
+    fr.readAsText(f);
+  });
+
   /* ---- zonas de mato ---- */
   function zoneModal(id) {
     var z = id ? clone(M.zones.filter(function (q) { return q.id === id; })[0]) : null;
@@ -1107,6 +1191,7 @@
     else if (a === 'salvar') { if (M) saveProject(); else toast('Crie um mapa primeiro.'); }
     else if (a === 'exportar') { if (M) exportGame(); else toast('Crie um mapa primeiro.'); }
     else if (a === 'pngmapa') modalPngMapa();
+    else if (a === 'juntar') modalJuntar();
     else if (a === 'png') openCrop();
     else if (a === 'tamanho') { if (M) modalTamanho(); else toast('Crie um mapa primeiro.'); }
     else if (a === 'undo') undo();
