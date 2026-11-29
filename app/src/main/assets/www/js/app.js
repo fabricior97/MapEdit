@@ -972,6 +972,7 @@
   $('cHand').onclick = function () { crop.hand = !crop.hand; $('cHand').textContent = 'Mover imagem com 1 dedo: ' + (crop.hand ? 'sim' : 'não'); $('cHand').className = 'btn' + (crop.hand ? ' on' : ''); };
   $('cOpen').onclick = function () { $('fImg').click(); };
   $('cClose').onclick = closeCrop;
+  $('cAll').onclick = function () { if (!crop.img) { toast('Abra um PNG primeiro.'); return; } crop.sel = { x: 0, y: 0, w: crop.img.width, h: crop.img.height }; syncCropInputs(); drawCrop(); };
   $('fImg').addEventListener('change', function (e) {
     var f = e.target.files && e.target.files[0]; e.target.value = ''; if (!f) return;
     var fr = new FileReader();
@@ -993,7 +994,8 @@
       g.putImageData(img, 0, 0);
     }
     stamp.clip = c; var gr = cropGrid();
-    if (gr > 0) stamp.scale = Math.round(M.T / gr * 1000) / 1000;   /* um quadradinho da imagem vira 1 tile do mapa */
+    if ($("cFull").checked) stamp.scale = 1;   /* tamanho total: 1 pixel da imagem = 1 pixel do mapa */
+    else if (gr > 0) stamp.scale = Math.round(M.T / gr * 1000) / 1000;   /* um quadradinho da imagem vira 1 tile do mapa */
     buildStamp(); $('cropM').classList.add('hidden'); tool = 'stamp'; ghost = null;
     renderTools(); renderSide(); redraw();
     toast('Recorte pronto. Arraste no mapa para colar.', 3000);

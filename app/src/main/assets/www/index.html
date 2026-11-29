@@ -120,6 +120,8 @@ input[type=number],input[type=text],select{width:100%;background:#0f1320;border:
       <div class="row"><input type="number" id="cW" placeholder="Larg."><input type="number" id="cH" placeholder="Alt."></div>
       <div class="lbl">Encaixar o recorte numa grade (px da imagem, 0 = livre)</div>
       <input type="number" id="cGrid" value="0" min="0">
+      <button class="btn" id="cAll" style="margin-top:6px">Selecionar a imagem inteira</button>
+      <div class="chk" style="margin-top:4px"><input type="checkbox" id="cFull" checked><span>Recorte no tamanho total do pixel (1 pixel da imagem = 1 pixel do mapa, qualquer tamanho de imagem)</span></div>
       <div class="chk" style="margin-top:8px"><input type="checkbox" id="cKey"><span>Apagar uma cor (fundo)</span></div>
       <div class="row"><input type="color" id="cKeyC" value="#000000"><input type="number" id="cKeyT" value="30" min="0" max="100"></div>
       <div class="hint" id="cInfo">Nenhum PNG aberto.</div>
