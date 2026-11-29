@@ -1,0 +1,49 @@
+name: Compilar APK
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Aceitar licencas do Android SDK (o SDK ja vem no runner)
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Compilar APK assinado (release)
+        run: gradle assembleRelease --no-daemon
+
+      - name: Nomear APK e conferir assinatura
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk ValkMapEditor.apk
+          "$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)/apksigner" verify --print-certs ValkMapEditor.apk
+
+      - name: Guardar APK como artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: ValkMapEditor-APK
+          path: ValkMapEditor.apk
+
+      - name: Publicar APK em Releases (baixar direto no celular)
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-build-${{ github.run_number }}
+          name: Valk Map Editor APK #${{ github.run_number }}
+          files: ValkMapEditor.apk

@@ -1,0 +1,48 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.fabricior97.valkmapeditor'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.fabricior97.valkmapeditor'
+        minSdk 21
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    // Assinatura fixa: mesma chave sempre = atualiza sem desinstalar
+    signingConfigs {
+        mapeditor {
+            storeFile file('mapeditor.jks')
+            storePassword 'mapeditor123'
+            keyAlias 'mapeditor'
+            keyPassword 'mapeditor123'
+            v1SigningEnabled true
+            v2SigningEnabled true
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.mapeditor
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.mapeditor
+        }
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
