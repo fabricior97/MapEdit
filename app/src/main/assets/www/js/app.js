@@ -1,9 +1,10 @@
-/* Valk Map Editor - editor de mapas por pixel do Valkémon.
- * - desenha o mapa pixel a pixel (lápis, borracha, balde, conta-gotas)
- * - importa um PNG, recorta um pedaço e carimba no mapa
- * - define colisão (bloqueado/livre), mato (zonas com lista de Valkémon), entradas (portas) e ponto inicial
- * - aumenta/diminui o mapa
- * - exporta map_<nome>.js + <nome>.png + <nome>.json para a pasta Download/ValkMapEditor
+/* Valk Map Editor v2 - editor de mapas por pixel do Valkémon.
+ * - desenha pixel a pixel (lápis, borracha, linha, retângulo, elipse, balde, trocar cor, conta-gotas, carimbo)
+ * - PNG como mapa (com escala %, pixel exato) e escala do mapa inteiro
+ * - camadas: bloqueio, ÁGUA, mato (zonas com Valkémon), entradas (portas/casas) e ponto inicial
+ * - modos de tile: pincel, retângulo, balde de área; detectar água pela cor azul
+ * - ver tudo / só entradas / só água / só mato / só bloqueios + legenda
+ * - exporta map_<nome>.js + <nome>.png + <nome>.json para Download/ValkMapEditor
  * Tudo roda offline dentro do WebView.
  */
 (function () {
@@ -35,11 +36,14 @@
   var M = null;                         /* mapa atual */
   var tool = 'pencil', color = '#c98b4a', recent = ['#3b8f2c', '#c98b4a', '#8d8d99', '#2f86e8', '#e8d9a0', '#2a6b22'];
   var brush = 1, tol = 0, zoneSel = 0;
-  var O = { gridT: true, gridP: false, blk: true, gr: true, warp: true };
+  var tmode = 'brush', tb = 1, filled = false, wpct = 60;   /* modo dos tiles, pincel dos tiles, preencher formas, % azul p/ detectar água */
+  var O = { gridT: true, gridP: false, blk: true, gr: true, water: true, warp: true, lbl: true };
   var stamp = { clip: null, c: null, scale: 1, smooth: true, snap: true, replace: false };
-  var ghost = null;
+  var ghost = null, shape = null, rectT = null;
   var ZCOL = ['#2ecc71', '#f1c40f', '#e67e22', '#9b59b6', '#1abc9c', '#e84393', '#00b8d9', '#d35400'];
   var undoS = [], redoS = [];
+  var ART_TOOLS = ['pencil', 'eraser', 'line', 'srect', 'ell', 'fill', 'swap', 'pick'];
+  var TILE_TOOLS = { block: ['blk', 1], free: ['blk', 0], grass: ['gr', -1], water: ['wt', 1], nowater: ['wt', 0] };
 
   function newMap(name, mw, mh, T, bg) {
     var W = mw * T, H = mh * T;
@@ -47,17 +51,17 @@
     var art = mkCanvas(W, H), g = art.getContext('2d');
     g.fillStyle = bg; g.fillRect(0, 0, W, H);
     M = { name: name, mw: mw, mh: mh, T: T, bg: bg, art: art, g: g, snap: copyCanvas(art),
-      blk: new Uint8Array(mw * mh), gr: new Uint8Array(mw * mh), zones: [], warps: [], spawn: null };
+      blk: new Uint8Array(mw * mh), gr: new Uint8Array(mw * mh), wt: new Uint8Array(mw * mh), wBlk: true, zones: [], warps: [], spawn: null };
     resetAfterLoad(); return true;
   }
   function resetAfterLoad() {
-    undoS = []; redoS = []; strokeBox = null; cellCh = []; ghost = null; zoneSel = 0;
+    undoS = []; redoS = []; strokeBox = null; cellCh = []; ghost = null; shape = null; rectT = null; zoneSel = 0;
     updBtns(); renderTools(); renderSide(); fitView(VM, M.art.width, M.art.height); redraw();
   }
 
   /* ================= historico (desfazer / refazer) ================= */
   var strokeBox = null, cellCh = [];
-  function pushH(e) { undoS.push(e); if (undoS.length > 60) undoS.shift(); redoS.length = 0; updBtns(); scheduleSave(); }
+  function pushH(e) { undoS.push(e); if (undoS.length > 40) undoS.shift(); redoS.length = 0; updBtns(); scheduleSave(); }
   function undo() { var e = undoS.pop(); if (!e) return; e.undo(); redoS.push(e); updBtns(); redraw(); renderSide(); scheduleSave(); }
   function redo() { var e = redoS.pop(); if (!e) return; e.redo(); undoS.push(e); updBtns(); redraw(); renderSide(); scheduleSave(); }
   function updBtns() { $('bUndo').disabled = !undoS.length; $('bRedo').disabled = !redoS.length; }
@@ -86,11 +90,20 @@
     });
   }
   function getState() {
-    return { mw: M.mw, mh: M.mh, art: copyCanvas(M.art), blk: M.blk.slice(), gr: M.gr.slice(), warps: clone(M.warps), spawn: M.spawn ? clone(M.spawn) : null };
+    return { mw: M.mw, mh: M.mh, art: copyCanvas(M.art), blk: M.blk.slice(), gr: M.gr.slice(), wt: M.wt.slice(), warps: clone(M.warps), spawn: M.spawn ? clone(M.spawn) : null };
   }
   function setState(s) {
     M.mw = s.mw; M.mh = s.mh; M.art = copyCanvas(s.art); M.g = M.art.getContext('2d'); M.snap = copyCanvas(s.art);
-    M.blk = s.blk.slice(); M.gr = s.gr.slice(); M.warps = clone(s.warps); M.spawn = s.spawn ? clone(s.spawn) : null;
+    M.blk = s.blk.slice(); M.gr = s.gr.slice(); M.wt = s.wt.slice(); M.warps = clone(s.warps); M.spawn = s.spawn ? clone(s.spawn) : null;
+  }
+  /* troca a grade inteira (tamanho/arte/camadas) com desfazer */
+  function commitGrid(s, msg) {
+    var before = getState(); setState(s); var after = getState();
+    pushH({
+      undo: function () { setState(before); fitView(VM, M.art.width, M.art.height); },
+      redo: function () { setState(after); fitView(VM, M.art.width, M.art.height); }
+    });
+    fitView(VM, M.art.width, M.art.height); renderSide(); redraw(); if (msg) toast(msg, 3000);
   }
   function changeWarps(fn) {
     var old = clone(M.warps); fn(M.warps); var nw = clone(M.warps);
@@ -118,11 +131,11 @@
   function doFill(px, py) {
     var W = M.art.width, H = M.art.height; if (px < 0 || py < 0 || px >= W || py >= H) return;
     var img = M.g.getImageData(0, 0, W, H), d = img.data, rgb = hexRgb(color), i0 = (py * W + px) * 4;
-    var tr = d[i0], tg = d[i0 + 1], tb = d[i0 + 2], ta = d[i0 + 3], t = tol;
-    if (t === 0 && ta === 255 && tr === rgb[0] && tg === rgb[1] && tb === rgb[2]) return;
+    var tr = d[i0], tg = d[i0 + 1], tb2 = d[i0 + 2], ta = d[i0 + 3], t = tol;
+    if (t === 0 && ta === 255 && tr === rgb[0] && tg === rgb[1] && tb2 === rgb[2]) return;
     var vis = new Uint8Array(W * H), stack = [py * W + px], minx = px, maxx = px, miny = py, maxy = py;
     vis[stack[0]] = 1;
-    function ok(i) { return Math.abs(d[i] - tr) <= t && Math.abs(d[i + 1] - tg) <= t && Math.abs(d[i + 2] - tb) <= t && Math.abs(d[i + 3] - ta) <= t; }
+    function ok(i) { return Math.abs(d[i] - tr) <= t && Math.abs(d[i + 1] - tg) <= t && Math.abs(d[i + 2] - tb2) <= t && Math.abs(d[i + 3] - ta) <= t; }
     while (stack.length) {
       var i = stack.pop(), x = i % W, y = (i / W) | 0, k = i * 4;
       d[k] = rgb[0]; d[k + 1] = rgb[1]; d[k + 2] = rgb[2]; d[k + 3] = 255;
@@ -134,11 +147,50 @@
     }
     M.g.putImageData(img, 0, 0); dirty(minx, miny, maxx - minx + 1, maxy - miny + 1);
   }
+  /* troca TODOS os pixels parecidos com o pixel tocado pela cor atual */
+  function doReplace(px, py) {
+    var W = M.art.width, H = M.art.height; if (px < 0 || py < 0 || px >= W || py >= H) return;
+    var img = M.g.getImageData(0, 0, W, H), d = img.data, rgb = hexRgb(color), i0 = (py * W + px) * 4;
+    var tr = d[i0], tg = d[i0 + 1], tb2 = d[i0 + 2], ta = d[i0 + 3], t = tol, n = 0, k;
+    if (t === 0 && ta === 255 && tr === rgb[0] && tg === rgb[1] && tb2 === rgb[2]) return;
+    for (k = 0; k < d.length; k += 4) {
+      if (Math.abs(d[k] - tr) <= t && Math.abs(d[k + 1] - tg) <= t && Math.abs(d[k + 2] - tb2) <= t && Math.abs(d[k + 3] - ta) <= t) {
+        d[k] = rgb[0]; d[k + 1] = rgb[1]; d[k + 2] = rgb[2]; d[k + 3] = 255; n++;
+      }
+    }
+    if (!n) return;
+    M.g.putImageData(img, 0, 0); dirty(0, 0, W, H); toast(n + ' pixels trocados.');
+  }
   function pickColor(px, py) {
     if (px < 0 || py < 0 || px >= M.art.width || py >= M.art.height) return;
     var p = M.g.getImageData(px, py, 1, 1).data;
     if (p[3] === 0) { toast('Esse pixel é transparente.'); return; }
     setColor(rgbHex(p[0], p[1], p[2]), true);
+  }
+  /* ---- formas (linha, retângulo, elipse) ---- */
+  function commitShape() {
+    if (!shape) return;
+    var a = shape.a, b = shape.b, x0 = Math.min(a.x, b.x), x1 = Math.max(a.x, b.x), y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y), x, y;
+    if (tool === 'line') bres(a.x, a.y, b.x, b.y, plot);
+    else if (tool === 'srect') {
+      if (filled) { M.g.fillStyle = color; M.g.fillRect(x0, y0, x1 - x0 + 1, y1 - y0 + 1); dirty(x0, y0, x1 - x0 + 1, y1 - y0 + 1); }
+      else { bres(x0, y0, x1, y0, plot); bres(x1, y0, x1, y1, plot); bres(x1, y1, x0, y1, plot); bres(x0, y1, x0, y0, plot); }
+    } else if (tool === 'ell') {
+      var cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, rx = (x1 - x0) / 2, ry = (y1 - y0) / 2;
+      if (filled) {
+        M.g.fillStyle = color;
+        for (y = y0; y <= y1; y++) {
+          var dy = ry > 0 ? (y - cy) / ry : 0, q = 1 - dy * dy; if (q < 0) continue;
+          var hw = rx * Math.sqrt(q), xs = Math.round(cx - hw), xe = Math.round(cx + hw);
+          M.g.fillRect(xs, y, xe - xs + 1, 1);
+        }
+        dirty(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+      } else {
+        var steps = Math.max(12, Math.ceil(Math.PI * 4 * Math.max(rx, ry, 1)));
+        for (x = 0; x < steps; x++) { var an = x / steps * Math.PI * 2; plot(Math.round(cx + rx * Math.cos(an)), Math.round(cy + ry * Math.sin(an))); }
+      }
+    }
+    shape = null; commitArt();
   }
 
   /* ---- carimbo ---- */
@@ -161,14 +213,57 @@
     M.g.drawImage(stamp.c, ghost.x, ghost.y); dirty(ghost.x, ghost.y, w, h); commitArt(); ghost = null;
   }
 
-  /* ---- tiles (colisao / mato / inicio) ---- */
+  /* ---- tiles (colisão / água / mato / início) ---- */
   function tileAt(p) {
     var tx = Math.floor(p.x / M.T), ty = Math.floor(p.y / M.T);
     return (tx < 0 || ty < 0 || tx >= M.mw || ty >= M.mh) ? null : { x: tx, y: ty };
   }
+  function tileClamp(p) { return { x: clamp(Math.floor(p.x / M.T), 0, M.mw - 1), y: clamp(Math.floor(p.y / M.T), 0, M.mh - 1) }; }
+  function tileSpec() { var s = TILE_TOOLS[tool]; if (!s) return null; return [s[0], tool === 'grass' ? zoneSel : s[1]]; }
   function paintTile(t) {
-    var i = t.y * M.mw + t.x;
-    if (tool === 'block') setCell('blk', i, 1); else if (tool === 'free') setCell('blk', i, 0); else if (tool === 'grass') setCell('gr', i, zoneSel);
+    var sp = tileSpec(); if (!sp) return;
+    var half = Math.floor(tb / 2), dx, dy, x, y;
+    for (dy = 0; dy < tb; dy++) for (dx = 0; dx < tb; dx++) {
+      x = t.x - half + dx; y = t.y - half + dy;
+      if (x >= 0 && y >= 0 && x < M.mw && y < M.mh) setCell(sp[0], y * M.mw + x, sp[1]);
+    }
+  }
+  function applyRectT() {
+    var sp = tileSpec(); if (!sp || !rectT) return;
+    var x0 = Math.min(rectT.a.x, rectT.b.x), x1 = Math.max(rectT.a.x, rectT.b.x), y0 = Math.min(rectT.a.y, rectT.b.y), y1 = Math.max(rectT.a.y, rectT.b.y), x, y;
+    for (y = y0; y <= y1; y++) for (x = x0; x <= x1; x++) setCell(sp[0], y * M.mw + x, sp[1]);
+  }
+  function floodTiles(t) {
+    var sp = tileSpec(); if (!sp) return;
+    var a = M[sp[0]], mw = M.mw, mh = M.mh, i0 = t.y * mw + t.x, target = a[i0], v = sp[1];
+    if (target === v) return;
+    var stack = [i0], seen = new Uint8Array(mw * mh); seen[i0] = 1;
+    while (stack.length) {
+      var i = stack.pop(), x = i % mw, y = (i / mw) | 0;
+      setCell(sp[0], i, v);
+      if (x > 0 && !seen[i - 1] && a[i - 1] === target) { seen[i - 1] = 1; stack.push(i - 1); }
+      if (x < mw - 1 && !seen[i + 1] && a[i + 1] === target) { seen[i + 1] = 1; stack.push(i + 1); }
+      if (y > 0 && !seen[i - mw] && a[i - mw] === target) { seen[i - mw] = 1; stack.push(i - mw); }
+      if (y < mh - 1 && !seen[i + mw] && a[i + mw] === target) { seen[i + mw] = 1; stack.push(i + mw); }
+    }
+    commitCells();
+  }
+  /* marca como água os tiles em que o desenho é azul */
+  function autoWater() {
+    var W = M.art.width, H = M.art.height, T = M.T, d = M.g.getImageData(0, 0, W, H).data, need = wpct / 100, before = cellCh.length, tx, ty, px, py, n, k, row;
+    for (ty = 0; ty < M.mh; ty++) for (tx = 0; tx < M.mw; tx++) {
+      n = 0;
+      for (py = 0; py < T; py++) {
+        row = ((ty * T + py) * W + tx * T) * 4;
+        for (px = 0; px < T; px++) {
+          k = row + px * 4;
+          if (d[k + 3] > 128 && d[k + 2] > 90 && d[k + 2] > d[k] + 25 && d[k + 2] > d[k + 1] - 10) n++;
+        }
+      }
+      if (n / (T * T) >= need) setCell('wt', ty * M.mw + tx, 1);
+    }
+    var added = cellCh.length - before; commitCells(); O.water = true; renderSide(); redraw();
+    toast(added ? added + ' tiles marcados como água.' : 'Nenhum tile azul novo encontrado. Tente diminuir a %.', 3000);
   }
   function setSpawn(t) {
     var old = M.spawn ? clone(M.spawn) : null, nw = { x: t.x, y: t.y };
@@ -246,11 +341,24 @@
     c.imageSmoothingEnabled = false; c.drawImage(M.art, 0, 0);
     var x0 = Math.max(0, Math.floor(-v.ox / s / T)), y0 = Math.max(0, Math.floor(-v.oy / s / T));
     var x1 = Math.min(M.mw, Math.ceil((v.w - v.ox) / s / T)), y1 = Math.min(M.mh, Math.ceil((v.h - v.oy) / s / T));
+    if (O.water) {
+      c.fillStyle = 'rgba(30,120,255,.5)';
+      for (y = y0; y < y1; y++) for (x = x0; x < x1; x++) if (M.wt[y * M.mw + x]) c.fillRect(x * T, y * T, T, T);
+      if (s * T >= 8) {
+        c.strokeStyle = 'rgba(190,230,255,.8)'; c.lineWidth = Math.max(1 / s, T * 0.06); c.beginPath();
+        for (y = y0; y < y1; y++) for (x = x0; x < x1; x++) if (M.wt[y * M.mw + x]) {
+          var wy = y * T + T * 0.5; c.moveTo(x * T + T * 0.15, wy);
+          c.quadraticCurveTo(x * T + T * 0.32, wy - T * 0.2, x * T + T * 0.5, wy);
+          c.quadraticCurveTo(x * T + T * 0.68, wy + T * 0.2, x * T + T * 0.85, wy);
+        }
+        c.stroke();
+      }
+    }
     if (O.gr) {
       var zc = {}; M.zones.forEach(function (z) { zc[z.id] = z.color; });
       for (y = y0; y < y1; y++) for (x = x0; x < x1; x++) {
         var gi = M.gr[y * M.mw + x]; if (!gi) continue;
-        c.globalAlpha = 0.42; c.fillStyle = zc[gi] || '#2ecc71'; c.fillRect(x * T, y * T, T, T);
+        c.globalAlpha = 0.45; c.fillStyle = zc[gi] || '#2ecc71'; c.fillRect(x * T, y * T, T, T);
       }
       c.globalAlpha = 1;
     }
@@ -268,12 +376,20 @@
       c.lineWidth = 1 / s; c.strokeStyle = 'rgba(255,255,255,.3)'; c.stroke();
     }
     c.lineWidth = 2 / s; c.strokeStyle = '#4aa3ff'; c.strokeRect(0, 0, W, H);
-    c.font = 'bold ' + Math.max(5, T * 0.55) + 'px sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.textAlign = 'center'; c.textBaseline = 'middle';
     if (O.warp) M.warps.forEach(function (w, k) {
-      c.fillStyle = 'rgba(60,150,255,.6)'; c.fillRect(w.x * T, w.y * T, T, T);
-      c.lineWidth = 1.5 / s; c.strokeStyle = '#bfe0ff'; c.strokeRect(w.x * T + 0.5 / s, w.y * T + 0.5 / s, T - 1 / s, T - 1 / s);
-      c.fillStyle = '#fff'; c.fillText(String(k + 1), w.x * T + T / 2, w.y * T + T / 2);
+      c.fillStyle = 'rgba(255,166,40,.75)'; c.fillRect(w.x * T, w.y * T, T, T);
+      c.lineWidth = 1.5 / s; c.strokeStyle = '#fff2d6'; c.strokeRect(w.x * T + 0.5 / s, w.y * T + 0.5 / s, T - 1 / s, T - 1 / s);
+      c.font = 'bold ' + Math.max(5, T * 0.55) + 'px sans-serif';
+      c.fillStyle = '#2a1500'; c.fillText(String(k + 1), w.x * T + T / 2, w.y * T + T / 2);
+      if (O.lbl && s * T >= 9) {
+        c.font = 'bold ' + Math.max(4, T * 0.32) + 'px sans-serif';
+        var txt = '\u2192 ' + w.to, tw = c.measureText(txt).width, lx = w.x * T + T / 2, ly = w.y > 0 ? w.y * T - T * 0.25 : (w.y + 1) * T + T * 0.25;
+        c.fillStyle = 'rgba(0,0,0,.78)'; c.fillRect(lx - tw / 2 - 2 / s, ly - T * 0.2, tw + 4 / s, T * 0.4);
+        c.fillStyle = '#ffd9a0'; c.fillText(txt, lx, ly);
+      }
     });
+    c.font = 'bold ' + Math.max(5, T * 0.55) + 'px sans-serif';
     if (M.spawn) {
       c.fillStyle = 'rgba(40,220,110,.75)'; c.beginPath(); c.arc(M.spawn.x * T + T / 2, M.spawn.y * T + T / 2, T * 0.42, 0, 6.2832); c.fill();
       c.fillStyle = '#04210f'; c.fillText('I', M.spawn.x * T + T / 2, M.spawn.y * T + T / 2);
@@ -281,6 +397,19 @@
     if (tool === 'stamp' && ghost && stamp.c) {
       c.globalAlpha = 0.75; c.drawImage(stamp.c, ghost.x, ghost.y); c.globalAlpha = 1;
       c.lineWidth = 1.5 / s; c.strokeStyle = '#ffd34a'; c.strokeRect(ghost.x, ghost.y, stamp.c.width, stamp.c.height);
+    }
+    if (shape) {
+      var a = shape.a, b = shape.b, sx0 = Math.min(a.x, b.x), sy0 = Math.min(a.y, b.y), sw = Math.abs(a.x - b.x) + 1, sh = Math.abs(a.y - b.y) + 1;
+      c.globalAlpha = 0.85; c.lineWidth = brush; c.strokeStyle = color; c.fillStyle = color;
+      if (tool === 'line') { c.beginPath(); c.moveTo(a.x + 0.5, a.y + 0.5); c.lineTo(b.x + 0.5, b.y + 0.5); c.stroke(); }
+      else if (tool === 'srect') { if (filled) c.fillRect(sx0, sy0, sw, sh); else c.strokeRect(sx0 + 0.5, sy0 + 0.5, sw - 1, sh - 1); }
+      else if (tool === 'ell') { c.beginPath(); c.ellipse(sx0 + sw / 2, sy0 + sh / 2, Math.max(0.5, (sw - 1) / 2), Math.max(0.5, (sh - 1) / 2), 0, 0, 6.2832); if (filled) c.fill(); else c.stroke(); }
+      c.globalAlpha = 1;
+    }
+    if (rectT) {
+      var rx0 = Math.min(rectT.a.x, rectT.b.x), ry0 = Math.min(rectT.a.y, rectT.b.y), rw = Math.abs(rectT.a.x - rectT.b.x) + 1, rh = Math.abs(rectT.a.y - rectT.b.y) + 1;
+      c.fillStyle = 'rgba(255,220,60,.25)'; c.fillRect(rx0 * T, ry0 * T, rw * T, rh * T);
+      c.lineWidth = 2 / s; c.strokeStyle = '#ffd34a'; c.strokeRect(rx0 * T, ry0 * T, rw * T, rh * T);
     }
     c.restore();
     var info = M.name + '  |  ' + M.mw + ' x ' + M.mh + ' tiles (' + M.T + ' px)  |  ' + M.art.width + ' x ' + M.art.height + ' px  |  zoom ' + Math.round(v.s * 100) + '%';
@@ -291,18 +420,26 @@
   /* ---- toque no mapa ---- */
   var drag = { last: null, start: null, moved: 0 };
   function dragMoved(s) { if (drag.start) drag.moved = Math.max(drag.moved, Math.abs(s.cx - drag.start.cx) + Math.abs(s.cy - drag.start.cy)); }
+  function paintLine(a, b) { bres(a.x, a.y, b.x, b.y, function (x, y) { paintTile({ x: x, y: y }); }); }
   var HMain = {
     pan: function () { return tool === 'hand' || !M; },
     view: redraw,
     down: function (p, s) {
       drag.start = s; drag.moved = 0; lastP = p; if (!M) return;
       var px = Math.floor(p.x), py = Math.floor(p.y), t;
+      if (TILE_TOOLS[tool]) {
+        if (tmode === 'rect') rectT = { a: tileClamp(p), b: tileClamp(p) };
+        else if (tmode === 'fill') { t = tileAt(p); if (t) floodTiles(t); }
+        else { t = tileAt(p); if (t) { paintTile(t); drag.last = t; } else drag.last = null; }
+        redraw(); return;
+      }
       switch (tool) {
         case 'pencil': case 'eraser': if (tool === 'pencil') useColor(); drag.last = { x: px, y: py }; plot(px, py); break;
+        case 'line': case 'srect': case 'ell': useColor(); shape = { a: { x: px, y: py }, b: { x: px, y: py } }; break;
         case 'fill': useColor(); doFill(px, py); commitArt(); break;
+        case 'swap': useColor(); doReplace(px, py); commitArt(); break;
         case 'pick': pickColor(px, py); break;
-        case 'stamp': if (stamp.c) ghost = stampPos(p); else toast('Use "Importar PNG" para cortar um pedaço primeiro.'); break;
-        case 'block': case 'free': case 'grass': t = tileAt(p); if (t) { paintTile(t); drag.last = t; } else drag.last = null; break;
+        case 'stamp': if (stamp.c) ghost = stampPos(p); else toast('Use "Carimbo (PNG)" para cortar um pedaço primeiro.'); break;
         case 'spawn': t = tileAt(p); if (t) setSpawn(t); break;
       }
       redraw();
@@ -310,35 +447,45 @@
     move: function (p, s) {
       lastP = p; if (!M) return; dragMoved(s);
       var px = Math.floor(p.x), py = Math.floor(p.y), t;
+      if (TILE_TOOLS[tool]) {
+        if (tmode === 'rect') { if (rectT) rectT.b = tileClamp(p); }
+        else if (tmode === 'brush') { t = tileAt(p); if (t) { if (drag.last) paintLine(drag.last, t); else paintTile(t); drag.last = t; } }
+        redraw(); return;
+      }
       switch (tool) {
         case 'pencil': case 'eraser': if (drag.last) bres(drag.last.x, drag.last.y, px, py, plot); drag.last = { x: px, y: py }; break;
+        case 'line': case 'srect': case 'ell': if (shape) shape.b = { x: px, y: py }; break;
         case 'pick': pickColor(px, py); break;
         case 'stamp': if (stamp.c) ghost = stampPos(p); break;
-        case 'block': case 'free': case 'grass':
-          t = tileAt(p); if (t) { if (drag.last) bres(drag.last.x, drag.last.y, t.x, t.y, function (x, y) { if (x >= 0 && y >= 0 && x < M.mw && y < M.mh) paintTile({ x: x, y: y }); }); else paintTile(t); drag.last = t; }
-          break;
       }
       redraw();
     },
     up: function (p, s) {
       if (!M) return; dragMoved(s);
+      if (TILE_TOOLS[tool]) {
+        if (tmode === 'rect') { if (rectT) { rectT.b = tileClamp(p); applyRectT(); rectT = null; } commitCells(); }
+        else if (tmode === 'brush') commitCells();
+        renderSide(); redraw(); return;
+      }
       switch (tool) {
         case 'pencil': case 'eraser': commitArt(); break;
+        case 'line': case 'srect': case 'ell': if (shape) { shape.b = { x: Math.floor(p.x), y: Math.floor(p.y) }; commitShape(); } break;
         case 'stamp': placeStamp(); break;
-        case 'block': case 'free': case 'grass': commitCells(); break;
         case 'warp': if (drag.moved < 10) { var t = tileAt(p); if (t) warpModal(t); } break;
       }
       redraw();
     },
-    cancel: function () { commitArt(); commitCells(); ghost = null; redraw(); }
+    cancel: function () { commitArt(); commitCells(); ghost = null; shape = null; rectT = null; redraw(); }
   };
   gestures(VM, HMain);
 
   /* ================= ferramentas e painel lateral ================= */
   var TOOLS = [
-    ['pencil', '✏️', 'Lápis'], ['eraser', '🧽', 'Borracha'], ['fill', '🪣', 'Balde'], ['pick', '💧', 'Pegar cor'], ['stamp', '🖼️', 'Carimbo'], ['hand', '✋', 'Mover'],
+    ['pencil', '✏️', 'Lápis'], ['eraser', '🧽', 'Borracha'], ['line', '📏', 'Linha'], ['srect', '⬜', 'Retângulo'], ['ell', '⭕', 'Elipse'],
+    ['fill', '🪣', 'Balde'], ['swap', '🔁', 'Trocar cor'], ['pick', '🎨', 'Pegar cor'], ['stamp', '🖼️', 'Carimbo'], ['hand', '✋', 'Mover'],
     null,
-    ['block', '⛔', 'Bloquear'], ['free', '✅', 'Liberar'], ['grass', '🌿', 'Mato'], ['warp', '🚪', 'Entrada'], ['spawn', '📍', 'Início']
+    ['block', '⛔', 'Bloquear'], ['free', '✅', 'Liberar'], ['water', '🌊', 'Água'], ['nowater', '🏜️', 'Sem água'], ['grass', '🌿', 'Mato'],
+    ['warp', '🚪', 'Entrada'], ['spawn', '📍', 'Início']
   ];
   function renderTools() {
     var h = '';
@@ -349,19 +496,37 @@
     $('tools').innerHTML = h;
   }
   function setTool(t) {
-    tool = t; ghost = null;
+    tool = t; ghost = null; shape = null; rectT = null;
     if (t === 'block' || t === 'free') O.blk = true;
     if (t === 'grass') O.gr = true;
+    if (t === 'water' || t === 'nowater') O.water = true;
     if (t === 'warp' || t === 'spawn') O.warp = true;
     renderTools(); renderSide(); redraw();
   }
   function palHTML() { return '<div class="pal">' + recent.map(function (c) { return '<i data-act="pal" data-c="' + c + '" style="background:' + c + '"></i>'; }).join('') + '</div>'; }
+  function chk(id, label, on) { return '<div class="chk"><input type="checkbox" id="' + id + '"' + (on ? ' checked' : '') + '><span>' + label + '</span></div>'; }
+  function lg(col, label) { return '<div class="lg"><i style="background:' + col + '"></i><span>' + label + '</span></div>'; }
+  function tileModeHTML() {
+    var h = '<span class="lbl">Modo de pintar</span><div class="row">';
+    [['brush', 'Pincel'], ['rect', 'Retângulo'], ['fill', 'Balde']].forEach(function (m) {
+      h += '<button class="btn' + (tmode === m[0] ? ' on' : '') + '" data-act="tmode" data-v="' + m[0] + '">' + m[1] + '</button>';
+    });
+    h += '</div>';
+    if (tmode === 'brush') h += '<span class="lbl">Pincel: <b id="tbV">' + tb + '</b> x ' + '<b id="tbV2">' + tb + '</b> tiles</span><input type="range" id="tbIn" min="1" max="8" value="' + tb + '">';
+    else if (tmode === 'rect') h += '<div class="hint">Arraste para marcar um retângulo de tiles e solte para aplicar.</div>';
+    else h += '<div class="hint">Toque num tile: pinta toda a área ligada que tem o mesmo valor.</div>';
+    return h;
+  }
   function renderSide() {
     var h = '';
-    if (tool === 'pencil' || tool === 'eraser' || tool === 'fill' || tool === 'pick') {
+    if (ART_TOOLS.indexOf(tool) >= 0) {
       h += '<div class="sec"><span class="lbl">Cor</span><input type="color" id="colIn" value="' + color + '">' + palHTML() + '</div>';
-      if (tool === 'pencil' || tool === 'eraser') h += '<span class="lbl">Tamanho do pincel: <b id="brV">' + brush + '</b> px</span><input type="range" id="brIn" min="1" max="12" value="' + brush + '">';
+      if (tool === 'pencil' || tool === 'eraser' || tool === 'line' || tool === 'srect' || tool === 'ell') h += '<span class="lbl">Tamanho do pincel: <b id="brV">' + brush + '</b> px</span><input type="range" id="brIn" min="1" max="12" value="' + brush + '">';
+      if (tool === 'srect' || tool === 'ell') h += chk('shFill', 'Preencher a forma', filled);
+      if (tool === 'line') h += '<div class="hint">Arraste do começo ao fim da linha e solte. Cada pixel é exato.</div>';
+      if (tool === 'srect' || tool === 'ell') h += '<div class="hint">Arraste de um canto ao canto oposto e solte.</div>';
       if (tool === 'fill') h += '<span class="lbl">Tolerância: <b id="tolV">' + tol + '</b></span><input type="range" id="tolIn" min="0" max="80" value="' + tol + '"><div class="hint">Balde pinta a área da mesma cor. Use tolerância para imagens com degradê.</div>';
+      if (tool === 'swap') h += '<span class="lbl">Tolerância: <b id="tolV">' + tol + '</b></span><input type="range" id="tolIn" min="0" max="80" value="' + tol + '"><div class="hint">Toque num pixel: TODOS os pixels dessa cor no mapa inteiro viram a cor escolhida.</div>';
       if (tool === 'pick') h += '<div class="hint">Toque (ou arraste) sobre o mapa para pegar a cor do pixel.</div>';
     } else if (tool === 'stamp') {
       h += '<div class="hint">' + (stamp.clip ? 'Recorte: ' + stamp.clip.width + ' x ' + stamp.clip.height + ' px. Encoste o dedo no mapa, arraste até o lugar e solte para colar.' : 'Nenhum recorte ainda.') + '</div>';
@@ -373,20 +538,24 @@
       h += '<div class="chk"><input type="checkbox" id="stRepl"' + (stamp.replace ? ' checked' : '') + '><span>Apagar o que está embaixo</span></div>';
       h += '<div class="chk"><input type="checkbox" id="stSm"' + (stamp.smooth ? ' checked' : '') + '><span>Suavizar ao diminuir</span></div>';
     } else if (tool === 'block') {
-      h += '<div class="hint">Pinte de <b style="color:#ff7d7d">vermelho</b> onde o jogador NÃO pode andar (paredes, árvores, água). Arraste para pintar vários tiles.</div>';
+      h += '<div class="hint">Pinte de <b style="color:#ff7d7d">vermelho</b> onde o jogador NÃO pode andar (paredes, árvores).</div>' + tileModeHTML();
     } else if (tool === 'free') {
-      h += '<div class="hint">Apaga o bloqueio: o tile volta a ser andável.</div>';
+      h += '<div class="hint">Apaga o bloqueio: o tile volta a ser andável.</div>' + tileModeHTML();
+    } else if (tool === 'water' || tool === 'nowater') {
+      h += '<div class="hint">' + (tool === 'water' ? 'Pinte de <b style="color:#7db8ff">azul</b> os tiles que são água (lago, rio, mar).' : 'Apaga a marcação de água.') + '</div>' + tileModeHTML();
+      if (M) h += chk('wBlkIn', 'Água bloqueia o andar', M.wBlk);
+      h += '<div class="sec" style="border-top:1px solid var(--bd);margin-top:6px;padding-top:4px"><span class="lbl">Detectar água pelo azul do desenho: tile com <b id="wpV">' + wpct + '</b>% ou mais de pixels azuis</span><input type="range" id="wpIn" min="20" max="100" value="' + wpct + '"><button class="btn ok" style="width:100%" data-act="wauto">Detectar água agora</button></div>';
     } else if (tool === 'grass') {
-      h += '<div class="hint">Escolha uma zona de mato e pinte os tiles. Cada zona tem sua lista de Valkémon.</div>';
+      h += '<div class="hint">Escolha uma zona de mato e pinte os tiles. Cada zona tem sua lista de Valkémon.</div>' + tileModeHTML();
       h += '<div class="item' + (zoneSel === 0 ? ' on' : '') + '" data-act="zsel" data-id="0"><span class="dot" style="background:#555"></span><span class="nm">Sem mato (apagar)</span></div>';
       M && M.zones.forEach(function (z) {
         h += '<div class="item' + (zoneSel === z.id ? ' on' : '') + '" data-act="zsel" data-id="' + z.id + '"><span class="dot" style="background:' + esc(z.color) + '"></span><span class="nm">' + esc(z.name) + ' (' + z.encounters.length + ')</span><button class="btn ed" data-act="zedit" data-id="' + z.id + '">Editar</button></div>';
       });
       h += '<button class="btn ok" style="width:100%" data-act="zadd">+ Nova zona de mato</button>';
     } else if (tool === 'warp') {
-      h += '<div class="hint">Toque num tile para criar uma <b style="color:#8fc6ff">entrada</b> (porta, escada, saída do mapa). Toque numa entrada existente para editar ou apagar.</div>';
+      h += '<div class="hint">Toque num tile para criar uma <b style="color:#ffc766">entrada</b> (porta de casa, escada, saída do mapa). Toque numa entrada existente para editar ou apagar.</div>';
       M && M.warps.forEach(function (w, i) {
-        h += '<div class="item" data-act="wedit" data-i="' + i + '"><span class="dot" style="background:#4aa3ff"></span><span class="nm">' + (i + 1) + ': (' + w.x + ',' + w.y + ') &rarr; ' + esc(w.to) + '</span></div>';
+        h += '<div class="item" data-act="wedit" data-i="' + i + '"><span class="dot" style="background:#ffa628"></span><span class="nm">' + (i + 1) + ': (' + w.x + ',' + w.y + ') &rarr; ' + esc(w.to) + '</span></div>';
       });
     } else if (tool === 'spawn') {
       h += '<div class="hint">Toque num tile para marcar onde o jogador aparece neste mapa.</div>';
@@ -394,11 +563,22 @@
     } else if (tool === 'hand') {
       h += '<div class="hint">Arraste com 1 dedo para mover o mapa. Em qualquer ferramenta, 2 dedos fazem zoom e movem.</div>';
     }
-    h += '<div class="sec" style="margin-top:12px;border-top:1px solid var(--bd);padding-top:6px"><span class="lbl">Mostrar</span>' +
-      chk('oGT', 'Grade dos tiles', O.gridT) + chk('oGP', 'Grade dos pixels (zoom alto)', O.gridP) + chk('oBl', 'Bloqueios', O.blk) + chk('oGr', 'Mato', O.gr) + chk('oWp', 'Entradas e início', O.warp) + '</div>';
+    h += '<div class="sec" style="margin-top:12px;border-top:1px solid var(--bd);padding-top:6px"><span class="lbl">Ver no mapa</span>' +
+      '<div class="row"><button class="btn" data-act="view" data-v="all">Tudo</button><button class="btn" data-act="view" data-v="warp">Entradas</button></div>' +
+      '<div class="row"><button class="btn" data-act="view" data-v="water">Água</button><button class="btn" data-act="view" data-v="grass">Mato</button></div>' +
+      '<div class="row"><button class="btn" data-act="view" data-v="block">Bloqueios</button><button class="btn" data-act="view" data-v="clean">Só arte</button></div>' +
+      chk('oGT', 'Grade dos tiles', O.gridT) + chk('oGP', 'Grade dos pixels (zoom alto)', O.gridP) + chk('oBl', 'Bloqueios', O.blk) + chk('oWt', 'Água', O.water) + chk('oGr', 'Mato', O.gr) + chk('oWp', 'Entradas e início', O.warp) + chk('oLb', 'Nomes das entradas', O.lbl) + '</div>';
+    if (M) {
+      var nW = 0, nB = 0, nG = 0, i;
+      for (i = 0; i < M.blk.length; i++) { if (M.wt[i]) nW++; if (M.blk[i]) nB++; if (M.gr[i]) nG++; }
+      h += '<div class="sec" style="margin-top:8px;border-top:1px solid var(--bd);padding-top:6px"><span class="lbl">Legenda</span>' +
+        lg('rgba(255,60,60,.7)', 'Bloqueado (' + nB + ' tiles)') + lg('rgba(30,120,255,.7)', 'Água (' + nW + ' tiles)');
+      M.zones.forEach(function (z) { h += lg(esc(z.color), 'Mato: ' + esc(z.name) + ' (' + z.encounters.length + ' Valkémon)'); });
+      if (!M.zones.length) h += lg('#2ecc71', 'Mato (' + nG + ' tiles)');
+      h += lg('#ffa628', 'Entrada: porta/casa (' + M.warps.length + ')') + lg('#28dc6e', 'Início do jogador') + '</div>';
+    }
     $('side').innerHTML = h;
   }
-  function chk(id, label, on) { return '<div class="chk"><input type="checkbox" id="' + id + '"' + (on ? ' checked' : '') + '><span>' + label + '</span></div>'; }
 
   $('tools').addEventListener('click', function (e) { var b = e.target.closest('[data-tool]'); if (b) setTool(b.getAttribute('data-tool')); });
   $('side').addEventListener('click', function (e) {
@@ -411,12 +591,27 @@
     else if (a === 'zedit') zoneModal(+t.getAttribute('data-id'));
     else if (a === 'zadd') zoneModal(0);
     else if (a === 'wedit') { var w = M.warps[+t.getAttribute('data-i')]; if (w) warpModal({ x: w.x, y: w.y }); }
+    else if (a === 'tmode') { tmode = t.getAttribute('data-v'); rectT = null; renderSide(); redraw(); }
+    else if (a === 'wauto') autoWater();
+    else if (a === 'view') {
+      var v = t.getAttribute('data-v');
+      O.blk = O.gr = O.water = O.warp = O.lbl = (v === 'all');
+      if (v === 'all') O.gridT = true;
+      else if (v === 'clean') O.gridT = false;
+      else if (v === 'warp') { O.warp = true; O.lbl = true; }
+      else if (v === 'water') O.water = true;
+      else if (v === 'grass') O.gr = true;
+      else if (v === 'block') O.blk = true;
+      renderSide(); redraw();
+    }
   });
   $('side').addEventListener('input', function (e) {
     var id = e.target.id;
     if (id === 'colIn') color = e.target.value;
     else if (id === 'brIn') { brush = +e.target.value; $('brV').textContent = brush; }
     else if (id === 'tolIn') { tol = +e.target.value; $('tolV').textContent = tol; }
+    else if (id === 'tbIn') { tb = +e.target.value; $('tbV').textContent = tb; $('tbV2').textContent = tb; }
+    else if (id === 'wpIn') { wpct = +e.target.value; $('wpV').textContent = wpct; }
   });
   $('side').addEventListener('change', function (e) {
     var id = e.target.id, on = e.target.checked;
@@ -424,11 +619,15 @@
     else if (id === 'stSnap') stamp.snap = on;
     else if (id === 'stRepl') stamp.replace = on;
     else if (id === 'stSm') { stamp.smooth = on; buildStamp(); }
+    else if (id === 'shFill') filled = on;
+    else if (id === 'wBlkIn') { if (M) { M.wBlk = on; scheduleSave(); } }
     else if (id === 'oGT') O.gridT = on;
     else if (id === 'oGP') O.gridP = on;
     else if (id === 'oBl') O.blk = on;
+    else if (id === 'oWt') O.water = on;
     else if (id === 'oGr') O.gr = on;
     else if (id === 'oWp') O.warp = on;
+    else if (id === 'oLb') O.lbl = on;
     redraw();
   });
   document.querySelector('#zoom').addEventListener('click', function (e) {
@@ -467,29 +666,63 @@
       }
     });
     showModal('Novo mapa',
-      '<div class="grid2"><div><span class="lbl">Nome do mapa</span><input type="text" id="nName" value="rota1"></div><div><span class="lbl">Tamanho do tile (pixels)</span><select id="nT"><option>16</option><option>32</option><option>48</option><option>64</option></select></div></div>' +
+      '<div class="grid2"><div><span class="lbl">Nome do mapa</span><input type="text" id="nName" value="rota1"></div><div><span class="lbl">Tamanho do tile (pixels)</span><select id="nT"><option>8</option><option selected>16</option><option>32</option><option>48</option><option>64</option></select></div></div>' +
       '<div class="grid2"><div><span class="lbl">Largura (tiles)</span><input type="number" id="nW" value="24" min="1" max="512"></div><div><span class="lbl">Altura (tiles)</span><input type="number" id="nH" value="15" min="1" max="512"></div></div>' +
       '<span class="lbl">Cor de fundo</span><input type="color" id="nBg" value="#3b8f2c">' +
-      '<div class="hint">A ilha do jogo hoje tem 24 x 15 tiles. Com tile de 16 px, cada tile é 16 x 16 pixels para você pintar. Dá para aumentar o mapa depois em "Tamanho do mapa".</div>', btns);
+      '<div class="hint">A ilha do jogo hoje tem 24 x 15 tiles. Com tile de 16 px, cada tile é 16 x 16 pixels para você pintar. Já tem um PNG pronto? Use "PNG como mapa" na barra de cima.</div>', btns);
   }
 
+  /* ---- tamanho do mapa: mudar tiles e escalar a arte ---- */
+  function resampleLayer(a, ow, oh, nw, nh) {
+    var r = new Uint8Array(nw * nh), x, y, ox, oy;
+    for (y = 0; y < nh; y++) {
+      oy = Math.min(oh - 1, Math.floor((y + 0.5) * oh / nh));
+      for (x = 0; x < nw; x++) { ox = Math.min(ow - 1, Math.floor((x + 0.5) * ow / nw)); r[y * nw + x] = a[oy * ow + ox]; }
+    }
+    return r;
+  }
+  function scaleCanvas(src, f, smooth) {
+    var w = Math.max(1, Math.round(src.width * f)), h = Math.max(1, Math.round(src.height * f)), c = mkCanvas(w, h), g = c.getContext('2d');
+    g.imageSmoothingEnabled = !!smooth; try { g.imageSmoothingQuality = 'high'; } catch (_) {}
+    g.drawImage(src, 0, 0, src.width, src.height, 0, 0, w, h); return c;
+  }
+  function gridOk(nw, nh, T) {
+    var W = nw * T, H = nh * T;
+    if (!(nw >= 1 && nh >= 1) || nw > 512 || nh > 512 || W > 8192 || H > 8192 || W * H > 16000000) { toast('Grande demais (máx. 512 tiles e 8192 px de lado).', 3500); return false; }
+    return true;
+  }
   function modalTamanho() {
     if (!M) return;
     var anc = { x: 0, y: 0 };
     var g = '';
     for (var r = 0; r < 3; r++) { g += '<div>'; for (var c = 0; c < 3; c++) g += '<button data-ax="' + c + '" data-ay="' + r + '"' + (c === 0 && r === 0 ? ' class="on"' : '') + '>' + (c === 0 && r === 0 ? '■' : '') + '</button>'; g += '</div>'; }
     showModal('Tamanho do mapa',
-      '<div class="hint">Agora: ' + M.mw + ' x ' + M.mh + ' tiles. Escolha o novo tamanho e de que lado o mapa cresce (ou encolhe).</div>' +
+      '<div class="hint">Agora: ' + M.mw + ' x ' + M.mh + ' tiles (' + M.art.width + ' x ' + M.art.height + ' px). Escolha o novo tamanho e de que lado o mapa cresce (ou encolhe).</div>' +
       '<div class="grid2"><div><span class="lbl">Largura (tiles)</span><input type="number" id="rW" value="' + M.mw + '" min="1" max="512"></div><div><span class="lbl">Altura (tiles)</span><input type="number" id="rH" value="' + M.mh + '" min="1" max="512"></div></div>' +
       '<span class="lbl">Âncora (o mapa atual fica neste canto)</span><div class="anchor" id="rA">' + g + '</div>' +
-      '<div class="hint">A área nova é preenchida com a cor de fundo. Dá para desfazer.</div>',
+      '<div class="hint">A área nova é preenchida com a cor de fundo. Dá para desfazer.</div>' +
+      '<div style="border-top:1px solid var(--bd);margin-top:10px;padding-top:6px"><span class="lbl">Escalar o mapa inteiro (arte, água, bloqueios, mato e entradas)</span>' +
+      '<div class="row"><input type="number" id="sP" value="100" min="5" max="800"><span style="flex:0 0 auto">%</span></div>' +
+      '<div class="row"><button class="btn" data-sp="25">25%</button><button class="btn" data-sp="50">50%</button><button class="btn" data-sp="200">200%</button><button class="btn" data-sp="400">400%</button></div>' +
+      '<div class="chk"><input type="checkbox" id="sSm"><span>Suavizar (desmarcado = pixel exato)</span></div><div class="hint" id="sInfo"></div></div>',
       [{ t: 'Cancelar' }, {
-        t: 'Aplicar', cls: 'ok', fn: function () {
+        t: 'Aplicar tamanho', cls: 'ok', fn: function () {
           var nw = parseInt($('rW').value, 10), nh = parseInt($('rH').value, 10);
           if (!(nw >= 1 && nh >= 1 && nw <= 512 && nh <= 512)) { toast('Valores entre 1 e 512.'); return false; }
           if (!resizeMap(nw, nh, anc.x / 2, anc.y / 2)) return false;
         }
+      }, {
+        t: 'Escalar tudo', cls: 'ok', fn: function () {
+          var f = (parseFloat($('sP').value) || 0) / 100; if (!(f > 0)) { toast('Digite uma escala em %.'); return false; }
+          if (!scaleMap(f, $('sSm').checked)) return false;
+        }
       }]);
+    function updS() {
+      var f = (parseFloat($('sP').value) || 0) / 100, nw = Math.max(1, Math.round(M.mw * f)), nh = Math.max(1, Math.round(M.mh * f));
+      $('sInfo').textContent = f > 0 ? 'Resultado: ' + nw + ' x ' + nh + ' tiles (' + nw * M.T + ' x ' + nh * M.T + ' px).' : '';
+    }
+    $('sP').oninput = updS; updS();
+    Array.prototype.forEach.call(document.querySelectorAll('[data-sp]'), function (b) { b.onclick = function () { $('sP').value = b.getAttribute('data-sp'); updS(); }; });
     Array.prototype.forEach.call(document.querySelectorAll('#rA button'), function (b) {
       b.onclick = function () {
         anc.x = +b.getAttribute('data-ax'); anc.y = +b.getAttribute('data-ay');
@@ -499,26 +732,116 @@
     });
   }
   function resizeMap(nw, nh, ax, ay) {
-    var T = M.T, W = nw * T, H = nh * T;
-    if (W > 8192 || H > 8192 || W * H > 16000000) { toast('Grande demais (máx. 8192 px de lado).', 3500); return false; }
+    var T = M.T;
+    if (!gridOk(nw, nh, T)) return false;
     if (nw === M.mw && nh === M.mh) return true;
-    var before = getState(), dx = Math.round((nw - M.mw) * ax), dy = Math.round((nh - M.mh) * ay);
+    var dx = Math.round((nw - M.mw) * ax), dy = Math.round((nh - M.mh) * ay), W = nw * T, H = nh * T;
     var art = mkCanvas(W, H), g = art.getContext('2d'); g.fillStyle = M.bg; g.fillRect(0, 0, W, H); g.drawImage(M.art, dx * T, dy * T);
-    var blk = new Uint8Array(nw * nh), gr = new Uint8Array(nw * nh), x, y;
+    var blk = new Uint8Array(nw * nh), gr = new Uint8Array(nw * nh), wt = new Uint8Array(nw * nh), x, y;
     for (y = 0; y < nh; y++) for (x = 0; x < nw; x++) {
       var ox = x - dx, oy = y - dy;
-      if (ox >= 0 && oy >= 0 && ox < M.mw && oy < M.mh) { blk[y * nw + x] = M.blk[oy * M.mw + ox]; gr[y * nw + x] = M.gr[oy * M.mw + ox]; }
+      if (ox >= 0 && oy >= 0 && ox < M.mw && oy < M.mh) { blk[y * nw + x] = M.blk[oy * M.mw + ox]; gr[y * nw + x] = M.gr[oy * M.mw + ox]; wt[y * nw + x] = M.wt[oy * M.mw + ox]; }
     }
     var warps = M.warps.map(function (w) { return { x: w.x + dx, y: w.y + dy, to: w.to, tx: w.tx, ty: w.ty, dir: w.dir }; })
       .filter(function (w) { return w.x >= 0 && w.y >= 0 && w.x < nw && w.y < nh; });
     var sp = M.spawn ? { x: M.spawn.x + dx, y: M.spawn.y + dy } : null;
     if (sp && (sp.x < 0 || sp.y < 0 || sp.x >= nw || sp.y >= nh)) sp = null;
-    setState({ mw: nw, mh: nh, art: art, blk: blk, gr: gr, warps: warps, spawn: sp });
-    var after = getState();
-    pushH({ undo: function () { setState(before); fitView(VM, M.art.width, M.art.height); }, redo: function () { setState(after); fitView(VM, M.art.width, M.art.height); } });
-    fitView(VM, M.art.width, M.art.height); renderSide(); redraw(); toast('Mapa agora com ' + nw + ' x ' + nh + ' tiles.');
+    commitGrid({ mw: nw, mh: nh, art: art, blk: blk, gr: gr, wt: wt, warps: warps, spawn: sp }, 'Mapa agora com ' + nw + ' x ' + nh + ' tiles.');
     return true;
   }
+  /* diminui/aumenta o mapa todo por pixel (vizinho mais próximo) */
+  function scaleMap(f, smooth) {
+    var T = M.T, nw = Math.max(1, Math.round(M.mw * f)), nh = Math.max(1, Math.round(M.mh * f));
+    if (!gridOk(nw, nh, T)) return false;
+    if (nw === M.mw && nh === M.mh) { toast('Já está nesse tamanho.'); return true; }
+    var art = mkCanvas(nw * T, nh * T), g = art.getContext('2d');
+    g.imageSmoothingEnabled = !!smooth; try { g.imageSmoothingQuality = 'high'; } catch (_) {}
+    g.drawImage(M.art, 0, 0, M.art.width, M.art.height, 0, 0, art.width, art.height);
+    var seen = {}, ow = M.mw, oh = M.mh;
+    var warps = [];
+    M.warps.forEach(function (w) {
+      var x = Math.min(nw - 1, Math.floor((w.x + 0.5) * nw / ow)), y = Math.min(nh - 1, Math.floor((w.y + 0.5) * nh / oh)), key = x + ',' + y;
+      if (seen[key]) return; seen[key] = 1; warps.push({ x: x, y: y, to: w.to, tx: w.tx, ty: w.ty, dir: w.dir });
+    });
+    var sp = M.spawn ? { x: Math.min(nw - 1, Math.floor((M.spawn.x + 0.5) * nw / ow)), y: Math.min(nh - 1, Math.floor((M.spawn.y + 0.5) * nh / oh)) } : null;
+    commitGrid({ mw: nw, mh: nh, art: art, blk: resampleLayer(M.blk, ow, oh, nw, nh), gr: resampleLayer(M.gr, ow, oh, nw, nh), wt: resampleLayer(M.wt, ow, oh, nw, nh), warps: warps, spawn: sp },
+      'Mapa escalado: ' + nw + ' x ' + nh + ' tiles.');
+    return true;
+  }
+
+  /* ---- PNG como mapa (cria mapa novo ou troca a arte do atual) ---- */
+  var pm = { img: null, name: '' };
+  function modalPngMapa() {
+    var T0 = M ? M.T : 16;
+    var opts = [8, 16, 32, 48, 64].map(function (t) { return '<option' + (t === T0 ? ' selected' : '') + '>' + t + '</option>'; }).join('');
+    showModal('PNG como mapa',
+      '<button class="btn" id="pmOpen" style="width:100%">Escolher PNG do celular</button><div class="hint" id="pmInfo">' + (pm.img ? 'PNG: ' + pm.img.width + ' x ' + pm.img.height + ' px' : 'Nenhum PNG escolhido.') + '</div>' +
+      '<div class="grid2"><div><span class="lbl">Escala (%) &mdash; diminuir / aumentar</span><input type="number" id="pmS" value="100" min="1" max="1600"></div><div><span class="lbl">Tile (pixels)</span><select id="pmT">' + opts + '</select></div></div>' +
+      '<div class="row"><button class="btn" data-ps="12.5">12%</button><button class="btn" data-ps="25">25%</button><button class="btn" data-ps="50">50%</button><button class="btn" data-ps="100">100%</button><button class="btn" data-ps="200">200%</button><button class="btn" data-ps="400">400%</button></div>' +
+      '<div class="chk"><input type="checkbox" id="pmSm"><span>Suavizar (desmarcado = pixel exato)</span></div>' +
+      '<span class="lbl">O que fazer</span><select id="pmMode"><option value="new">Criar mapa novo (fecha o atual: salve antes)</option><option value="rep"' + (M ? '' : ' disabled') + '>Trocar só a arte do mapa atual (mantém água, bloqueios, mato, entradas)</option></select>' +
+      '<span class="lbl">Nome do mapa</span><input type="text" id="pmN" value="' + esc(M ? M.name : (pm.name || 'rota1')) + '">' +
+      '<div class="hint" id="pmRes"></div>',
+      [{ t: 'Cancelar' }, { t: 'Aplicar', cls: 'ok', fn: applyPngMapa }]);
+    $('pmOpen').onclick = function () { $('fMap').click(); };
+    Array.prototype.forEach.call(document.querySelectorAll('[data-ps]'), function (b) { b.onclick = function () { $('pmS').value = b.getAttribute('data-ps'); updPm(); }; });
+    $('pmS').oninput = updPm; $('pmT').onchange = updPm;
+    $('pmMode').onchange = function () {
+      if ($('pmMode').value === 'rep' && M) { $('pmT').value = String(M.T); $('pmT').disabled = true; $('pmN').value = M.name; }
+      else $('pmT').disabled = false;
+      updPm();
+    };
+    updPm();
+  }
+  function pmCalc() {
+    if (!pm.img || !$('pmS')) return null;
+    var f = (parseFloat($('pmS').value) || 0) / 100, T = parseInt($('pmT').value, 10) || 16;
+    if (!(f > 0)) return null;
+    var W = Math.max(1, Math.round(pm.img.width * f)), H = Math.max(1, Math.round(pm.img.height * f));
+    return { f: f, T: T, W: W, H: H, nw: Math.ceil(W / T), nh: Math.ceil(H / T) };
+  }
+  function updPm() {
+    if (!$('pmRes')) return;
+    var r = pmCalc();
+    $('pmRes').textContent = r ? 'Resultado: imagem ' + r.W + ' x ' + r.H + ' px = mapa de ' + r.nw + ' x ' + r.nh + ' tiles (' + r.nw * r.T + ' x ' + r.nh * r.T + ' px).' : (pm.img ? 'Digite uma escala em %.' : 'Escolha um PNG primeiro.');
+  }
+  function applyPngMapa() {
+    var r = pmCalc(); if (!r) { toast('Escolha um PNG e a escala.'); return false; }
+    if (!gridOk(r.nw, r.nh, r.T)) return false;
+    var smooth = $('pmSm').checked, mode = $('pmMode').value, nm = $('pmN').value.trim() || 'mapa';
+    var sc = scaleCanvas(pm.img, r.f, smooth), NW = r.nw * r.T, NH = r.nh * r.T, x, y;
+    if (mode === 'rep' && M) {
+      var art = mkCanvas(NW, NH), g = art.getContext('2d'); g.fillStyle = M.bg; g.fillRect(0, 0, NW, NH); g.drawImage(sc, 0, 0);
+      var blk = new Uint8Array(r.nw * r.nh), gr = new Uint8Array(r.nw * r.nh), wt = new Uint8Array(r.nw * r.nh);
+      for (y = 0; y < Math.min(r.nh, M.mh); y++) for (x = 0; x < Math.min(r.nw, M.mw); x++) {
+        blk[y * r.nw + x] = M.blk[y * M.mw + x]; gr[y * r.nw + x] = M.gr[y * M.mw + x]; wt[y * r.nw + x] = M.wt[y * M.mw + x];
+      }
+      var warps = M.warps.filter(function (w) { return w.x < r.nw && w.y < r.nh; }), sp = M.spawn && M.spawn.x < r.nw && M.spawn.y < r.nh ? M.spawn : null;
+      commitGrid({ mw: r.nw, mh: r.nh, art: art, blk: blk, gr: gr, wt: wt, warps: clone(warps), spawn: sp ? clone(sp) : null }, 'Arte trocada: ' + r.nw + ' x ' + r.nh + ' tiles.');
+      return true;
+    }
+    var p = sc.getContext('2d').getImageData(0, 0, 1, 1).data, bg = p[3] ? rgbHex(p[0], p[1], p[2]) : '#3b8f2c';
+    if (!newMap(nm, r.nw, r.nh, r.T, bg)) return false;
+    M.g.drawImage(sc, 0, 0); M.snap = copyCanvas(M.art); redraw(); scheduleSave();
+    toast('Mapa criado com o PNG: ' + r.nw + ' x ' + r.nh + ' tiles.', 3000);
+    return true;
+  }
+  $('fMap').addEventListener('change', function (e) {
+    var f = e.target.files && e.target.files[0]; e.target.value = ''; if (!f) return;
+    var fr = new FileReader();
+    fr.onload = function () {
+      var im = new Image();
+      im.onload = function () {
+        pm.img = im; pm.name = slug(String(f.name || '').replace(/\.[^.]*$/, ''));
+        if ($('pmInfo')) { $('pmInfo').textContent = 'PNG: ' + im.width + ' x ' + im.height + ' px'; if ($('pmMode') && $('pmMode').value === 'new') $('pmN').value = pm.name; }
+        updPm();
+      };
+      im.onerror = function () { toast('Não consegui abrir essa imagem.'); };
+      im.src = fr.result;
+    };
+    fr.onerror = function () { toast('Erro ao ler o arquivo.'); };
+    fr.readAsDataURL(f);
+  });
 
   /* ---- zonas de mato ---- */
   function zoneModal(id) {
@@ -582,13 +905,13 @@
       }
     });
     showModal('Entrada no tile ' + t.x + ', ' + t.y,
-      '<div class="hint">Quando o jogador pisar neste tile, vai para o mapa de destino.</div>' +
-      '<span class="lbl">Nome do mapa de destino (ex.: centro_interior, rota1)</span><input type="text" id="wTo" value="' + esc(w.to) + '">' +
+      '<div class="hint">Quando o jogador pisar neste tile, vai para o mapa de destino (por exemplo, o interior de uma casa).</div>' +
+      '<span class="lbl">Nome do mapa de destino (ex.: casa_rival, centro_interior, rota1)</span><input type="text" id="wTo" value="' + esc(w.to) + '">' +
       '<div class="grid2"><div><span class="lbl">Aparece no tile X</span><input type="number" id="wX" value="' + w.tx + '"></div><div><span class="lbl">Aparece no tile Y</span><input type="number" id="wY" value="' + w.ty + '"></div></div>' +
       '<span class="lbl">Jogador olhando</span><select id="wD">' + dirs.map(function (d) { return '<option value="' + d[0] + '"' + (w.dir === d[0] ? ' selected' : '') + '>' + d[1] + '</option>'; }).join('') + '</select>', btns);
   }
 
-  /* ================= importar PNG e cortar ================= */
+  /* ================= importar PNG e cortar (carimbo) ================= */
   var CV2 = $('ccv'), crop = { img: null, view: makeView(CV2), sel: null, p0: null, hand: false };
   function cropGrid() { return Math.max(0, parseInt($('cGrid').value, 10) || 0); }
   function openCrop() {
@@ -689,9 +1012,9 @@
   }
   function dataObj() {
     return {
-      format: 'valkmap', version: 1, name: M.name, tileSize: M.T, width: M.mw, height: M.mh, bg: M.bg,
-      origem: 'canto superior esquerdo; linha 0 = norte do mapa; block: 1 = bloqueado; grass: id da zona de mato (0 = sem mato, letras = 10, 11...)',
-      block: rowsOf(M.blk), grass: rowsOf(M.gr), zones: clone(M.zones), warps: clone(M.warps), spawn: M.spawn ? clone(M.spawn) : null
+      format: 'valkmap', version: 2, name: M.name, tileSize: M.T, width: M.mw, height: M.mh, bg: M.bg,
+      origem: 'canto superior esquerdo; linha 0 = norte do mapa; block: 1 = bloqueado; water: 1 = água; grass: id da zona de mato (0 = sem mato, letras = 10, 11...)',
+      block: rowsOf(M.blk), water: rowsOf(M.wt), waterBlocks: !!M.wBlk, grass: rowsOf(M.gr), zones: clone(M.zones), warps: clone(M.warps), spawn: M.spawn ? clone(M.spawn) : null
     };
   }
   var saveTimer = 0;
@@ -702,14 +1025,15 @@
     }, 1500);
   }
   function loadProject(o) {
-    if (!o || o.format !== 'valkmap' || !o.art) { toast('Arquivo de projeto inválido.'); return; }
+    if (!o || (o.format !== 'valkmap') || !o.art) { toast('Arquivo de projeto inválido.'); return; }
     var im = new Image();
     im.onload = function () {
       var T = o.tileSize || 16, mw = o.width, mh = o.height;
       if (!(mw >= 1 && mh >= 1) || im.width !== mw * T || im.height !== mh * T) { toast('A imagem não bate com o tamanho do mapa.'); return; }
       var art = mkCanvas(im.width, im.height), g = art.getContext('2d'); g.drawImage(im, 0, 0);
       M = { name: o.name || 'mapa', mw: mw, mh: mh, T: T, bg: o.bg || '#3b8f2c', art: art, g: g, snap: copyCanvas(art),
-        blk: fromRows(o.block, mw, mh), gr: fromRows(o.grass, mw, mh), zones: o.zones || [], warps: o.warps || [], spawn: o.spawn || null };
+        blk: fromRows(o.block, mw, mh), gr: fromRows(o.grass, mw, mh), wt: fromRows(o.water, mw, mh), wBlk: o.waterBlocks !== false,
+        zones: o.zones || [], warps: o.warps || [], spawn: o.spawn || null };
       resetAfterLoad(); toast('Projeto aberto: ' + M.name);
     };
     im.onerror = function () { toast('Não consegui ler a imagem do projeto.'); };
@@ -750,6 +1074,8 @@
   }
   function exportGame() {
     var nm = slug(M.name), png = M.art.toDataURL('image/png'), o = dataObj();
+    /* para o jogo: se "água bloqueia" estiver ligado, a água entra também no bloqueio */
+    if (M.wBlk) { var mg = M.blk.slice(), i; for (i = 0; i < mg.length; i++) if (M.wt[i]) mg[i] = 1; o.block = rowsOf(mg); }
     o.format = 'valkmap-game'; o.image = nm + '.png'; delete o.bg;
     var withPng = clone(o); withPng.png = png;
     var js = '/* Valkémon - mapa "' + nm + '" (gerado pelo Valk Map Editor). Coloque em app/src/main/assets/www/js/ */\n' +
@@ -778,6 +1104,7 @@
     else if (a === 'abrir') $('fProj').click();
     else if (a === 'salvar') { if (M) saveProject(); else toast('Crie um mapa primeiro.'); }
     else if (a === 'exportar') { if (M) exportGame(); else toast('Crie um mapa primeiro.'); }
+    else if (a === 'pngmapa') modalPngMapa();
     else if (a === 'png') openCrop();
     else if (a === 'tamanho') { if (M) modalTamanho(); else toast('Crie um mapa primeiro.'); }
     else if (a === 'undo') undo();
